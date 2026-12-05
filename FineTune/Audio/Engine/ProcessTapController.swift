@@ -21,6 +21,12 @@ import os
 // The nonisolated(unsafe) annotation marks variables that cross the thread boundary.
 // Aligned Float32/Bool/Int reads/writes are atomic on Apple ARM64/x86-64.
 
+/// Local patch 2026-11-11 (re-review 3 F4): a crossfade whose new tap never started while the old one still played.
+/// The old output is kept; unlike other crossfade failures this is not followed by a destructive rebuild.
+struct SplitSwitchDeferred: LocalizedError {
+    var errorDescription: String? { "New tap did not start while the old one still plays; switch deferred, old output kept" }
+}
+
 @MainActor
 final class ProcessTapController: ProcessTapControlling {
     let app: AudioApp
@@ -86,6 +92,11 @@ final class ProcessTapController: ProcessTapControlling {
     private nonisolated(unsafe) var _secondaryCallbackID: UInt32 = 0
     /// Monotonic counter for unique callback IDs. Only written from main thread.
     private var nextCallbackID: UInt32 = 0
+    /// Local patch: whether the current secondary tap's split ring was flagged for a helper pre-start.
+    private var secondarySplitPrestart = false
+    /// Local patch: a crossfade gave up because the output helper did not play the new ring; the destructive switch
+    /// that follows starts its tap on direct output (restored to the helper later by the watchdog) (re-review R06).
+    private var forceDirectOnNextSwitch = false
 
     /// Crossfade state machine (RT-safe).
     /// During device switch, we run two taps simultaneously with complementary gain curves:
@@ -495,6 +506,71 @@ final class ProcessTapController: ProcessTapControlling {
         }
     }
 
+    // MARK: - Split output (local patch 2026-11-10, see SplitOutput.swift)
+
+    /// Claims a shared-memory ring for this tap's aggregate when the output is a single, non-aggregate device.
+    /// nil keeps FineTune's original direct output (multi-device / user aggregates / helper unavailable).
+    /// `prestart`: the helper starts the device before audio arrives — only for a switch away from a tap that was
+    /// audible, so a silent rebuild never files a routing request for the AirPods (final review C-6).
+    private func makeSplitSlot(aggregateID: AudioObjectID, outputUIDs: [String], prestart: Bool) -> SplitSlot? {
+        guard SplitOutput.shared.isEnabled else { return nil }
+        guard outputUIDs.count == 1, let uid = outputUIDs.first else {
+            logger.notice("Split output not used for \(self.app.name, privacy: .public): \(outputUIDs.count) output devices (direct path, AirPods switching may suffer)")
+            return nil
+        }
+        if let subs = audioDeviceID(for: uid)?.aggregateSubDeviceUIDs(), !subs.isEmpty {
+            logger.notice("Split output not used for \(self.app.name, privacy: .public): \(uid, privacy: .public) is an aggregate (direct path)")
+            return nil
+        }
+        let channels = SplitOutput.outputStreamChannels(of: aggregateID)
+        guard !channels.isEmpty else { return nil }
+        let rate = (try? aggregateID.readNominalSampleRate()) ?? 48000
+        // The helper plays a ring only if it matches the device itself; when the tap aggregate presents the device
+        // differently (e.g. a multichannel device folded to a stereo pair) the ring would never be played, so keep the
+        // direct path from the start instead of 1.5 s of silence first (re-review max m3).
+        if let deviceID = audioDeviceID(for: uid) {
+            let deviceChannels = SplitOutput.outputStreamChannels(of: deviceID)
+            let deviceRate = (try? deviceID.readNominalSampleRate()) ?? rate
+            // Only a definite mismatch excludes the tap; a failed read (device in transition) is "unknown" (3 F8).
+            if !deviceChannels.isEmpty && (deviceChannels != channels || abs(deviceRate - rate) > 1) {
+                // Claimed anyway but started direct: if the mismatch was a moment (profile switch), the watchdog
+                // brings the tap back once the helper accepts the ring (re-review 3 max MIN-5).
+                logger.notice("Split output: \(self.app.name, privacy: .public) starts direct: aggregate \(channels, privacy: .public) @ \(rate, privacy: .public) Hz vs device \(deviceChannels, privacy: .public) @ \(deviceRate, privacy: .public) Hz")
+                let slot = SplitOutput.shared.claimSlot(deviceUID: uid, streamChannels: channels, sampleRate: rate, prestart: false)
+                slot?.enableDirectOutput()
+                return slot
+            }
+        }
+        let slot = SplitOutput.shared.claimSlot(deviceUID: uid, streamChannels: channels, sampleRate: rate, prestart: prestart)
+        logger.info("Split output \(slot == nil ? "off" : "on", privacy: .public) for \(self.app.name, privacy: .public) → \(uid, privacy: .public) streams \(channels, privacy: .public) \(rate, privacy: .public) Hz prestart \(prestart, privacy: .public)")
+        return slot
+    }
+
+    /// Whether the tap being replaced played audible audio within the last 1.5 s (decides the helper pre-start).
+    private var primaryWasAudible: Bool {
+        if let split = primaryResources.splitSlot { return split.wasAudible(within: 1.5) }
+        // _peakLevel does not decay once callbacks stop: require a recent callback too (re-review max n3)
+        return hasRecentAudioCallback(within: 1.5) && _peakLevel > 0.0005
+    }
+
+    /// Switches this IOProc's output streams off, so this process only reads (input) and macOS does not classify it
+    /// as PlayAndRecord/VoiceChat; FineTuneOutputHelper plays the processed audio. If that fails, or a fallback was
+    /// requested meanwhile, the tap plays directly (audible, but scored 501 again). Call before AudioDeviceStart.
+    private func configureSplitOutput(_ split: SplitSlot, aggregateID: AudioObjectID, procID: AudioDeviceIOProcID?) {
+        if split.configureOutput(aggregateID: aggregateID, procID: procID) {
+            logger.info("Split output: output streams of the tap aggregate switched off")
+        } else {
+            logger.error("Split output: \(self.app.name, privacy: .public) plays directly (output streams kept on)")
+        }
+    }
+
+    @inline(__always)
+    nonisolated static func zeroOutputs(_ list: UnsafeMutablePointer<AudioBufferList>) {
+        for buffer in UnsafeMutableAudioBufferListPointer(list) {
+            if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) }
+        }
+    }
+
     private func outputStreamIndex(for deviceUID: String?) -> UInt? {
         guard let deviceUID, let deviceID = audioDeviceID(for: deviceUID) else {
             return nil
@@ -660,6 +736,9 @@ final class ProcessTapController: ProcessTapControlling {
         nextCallbackID += 1
         _primaryCallbackID = nextCallbackID
         let activateCallbackID = nextCallbackID
+        // Local patch 2026-11-10: render into the split-output ring instead of the device (see SplitOutput.swift).
+        let primarySplit = makeSplitSlot(aggregateID: primaryResources.aggregateDeviceID, outputUIDs: targetDeviceUIDs, prestart: false)
+        primaryResources.splitSlot = primarySplit
         err = AudioDeviceCreateIOProcIDWithBlock(&primaryResources.deviceProcID, primaryResources.aggregateDeviceID, queue) { @Sendable [weak self] _, inInputData, _, outOutputData, _ in
             guard let self else {
                 // Zero output to prevent garbage audio if controller is deallocated
@@ -669,7 +748,15 @@ final class ProcessTapController: ProcessTapControlling {
                 }
                 return
             }
-            self.processAudioCallback(inInputData, to: outOutputData, callbackID: activateCallbackID)
+            if let primarySplit, !primarySplit.isBypassed {
+                Self.zeroOutputs(outOutputData)
+                primarySplit.render(input: inInputData) { out in
+                    self.processAudioCallback(inInputData, to: out, callbackID: activateCallbackID)
+                }
+            } else {
+                self.processAudioCallback(inInputData, to: outOutputData, callbackID: activateCallbackID)
+                primarySplit?.noteDirect(outOutputData)
+            }
         }
         guard err == noErr else {
             cleanupPartialActivation()
@@ -677,6 +764,9 @@ final class ProcessTapController: ProcessTapControlling {
         }
 
         disableHardwareInputStreams(aggregateID: primaryResources.aggregateDeviceID, procID: primaryResources.deviceProcID)
+        if let primarySplit {
+            configureSplitOutput(primarySplit, aggregateID: primaryResources.aggregateDeviceID, procID: primaryResources.deviceProcID)
+        }
 
         // Seed the ramp target before AudioDeviceStart so the first IOProc callback
         // ramps from userVolume→userVolume (no-op) instead of 1.0→userVolume.
@@ -715,6 +805,7 @@ final class ProcessTapController: ProcessTapControlling {
     func updateDevices(to newDeviceUIDs: [String], preferredTapSourceDeviceUID: String? = nil, sourceDeviceDead: Bool = false) async throws {
         precondition(!newDeviceUIDs.isEmpty, "Must have at least one target device")
         self.preferredTapSourceDeviceUID = preferredTapSourceDeviceUID
+        defer { forceDirectOnNextSwitch = false }   // only for the destructive fallback of this very update (re-review 3 F7)
 
         guard activated else {
             targetDeviceUIDs = newDeviceUIDs
@@ -747,6 +838,12 @@ final class ProcessTapController: ProcessTapControlling {
             } catch is CancellationError {
                 logger.info("[UPDATE] Crossfade cancelled by invalidate()")
                 return
+            } catch let deferred as SplitSwitchDeferred {
+                // Local patch: the new tap did not start while the old one still plays — keep the old output (no
+                // destructive rebuild on the same slow device); the caller may retry (re-review 3 F4).
+                crossfadeTask = nil
+                logger.warning("[UPDATE] \(deferred.localizedDescription, privacy: .public)")
+                throw deferred
             } catch {
                 logger.warning("[UPDATE] Crossfade failed: \(error.localizedDescription), using fallback")
                 guard primaryResources.tapDescription != nil else {
@@ -776,6 +873,7 @@ final class ProcessTapController: ProcessTapControlling {
         let allUIDs = currentDeviceUIDs
         logger.info("[REFRESH] Tap source changing for \(self.app.name): \(oldPreferred ?? "mixdown") → \(preferredDeviceUID ?? "mixdown")")
 
+        defer { forceDirectOnNextSwitch = false }
         crossfadeTask?.cancel()
         crossfadeTask = Task {
             try await performCrossfadeSwitch(to: primaryUID, allDeviceUIDs: allUIDs)
@@ -785,6 +883,11 @@ final class ProcessTapController: ProcessTapControlling {
         } catch is CancellationError {
             logger.info("[REFRESH] Tap source refresh cancelled")
             return
+        } catch let deferred as SplitSwitchDeferred {
+            crossfadeTask = nil
+            self.preferredTapSourceDeviceUID = oldPreferred   // not switched: a later refresh must try again
+            logger.warning("[REFRESH] \(deferred.localizedDescription, privacy: .public)")
+            throw deferred
         } catch {
             logger.warning("[REFRESH] Crossfade failed, using destructive switch: \(error.localizedDescription)")
             guard primaryResources.tapDescription != nil else {
@@ -921,6 +1024,56 @@ final class ProcessTapController: ProcessTapControlling {
         logger.info("[CROSSFADE] Step 4: Waiting for secondary tap warmup (\(warmupMs)ms)...")
         try await Task.sleep(for: .milliseconds(UInt64(warmupMs)))
 
+        // Local patch 2026-11-10/11 (split output): fade only once FineTuneOutputHelper is really playing the new ring.
+        // The helper pre-starts the device only when the old tap was audible (secondarySplitPrestart); then wait for
+        // FineTune's new IOProc to write (≤2 s: a Bluetooth device can take a while to run) and for the helper's
+        // echo (≤700 ms after that); no echo → this tap plays directly, so a switch never ends in silence. A silent
+        // switch does not wait: the helper starts the device when audio arrives (final review A-1).
+        if let split = secondaryResources.splitSlot, !split.isBypassed, secondarySplitPrestart {
+            defer { split.clearPrestart() }   // the helper holds the device (≤4 s) only while this waits
+            // The old tap still producing sound tells "new tap broken" from "app just paused" (the tap aggregate
+            // starts its IO only when the app plays: kAudioAggregateDeviceTapAutoStartKey).
+            let oldStillAudible = {
+                self.primaryResources.splitSlot?.wasAudible(within: 0.3)
+                    ?? (self.hasRecentAudioCallback(within: 0.3) && self._peakLevel > 0.0005)
+            }
+            let writerLimitMs = isBluetoothDestination ? 3500 : 2000   // Bluetooth IO can take seconds to start (3 MIN-8)
+            var writerMs = 0
+            while !split.writerStarted && writerMs < writerLimitMs && oldStillAudible() {
+                try await Task.sleep(for: .milliseconds(10))
+                writerMs += 10
+            }
+            if !split.writerStarted {
+                if oldStillAudible() {
+                    // The new aggregate does not run while the app plays: keep the old output rather than fade into
+                    // silence (re-reviews R02/M1, 3 F4); the caller does not rebuild on the same device, it may retry.
+                    logger.error("[CROSSFADE] New tap not running after \(writerMs)ms; keeping the current output")
+                    throw SplitSwitchDeferred()
+                }
+                // App paused: nothing to hand over; the helper starts the device when sound arrives.
+                logger.info("[CROSSFADE] App silent; switching without waiting for the output helper")
+            } else {
+                // 700 ms for the helper's echo; longer (≤2 s) while its main loop is inside a blocking HAL call
+                // (a Bluetooth start), where the echo is late rather than missing (re-review max M1).
+                var waitedMs = 0
+                var lastBusyMs = -1000
+                while !split.isReaderReady {
+                    if SplitOutput.shared.isHelperBusy { lastBusyMs = waitedMs }
+                    // busy seen within the last 300 ms: still in (or just out of) its device start (3 max MIN-2)
+                    guard waitedMs < 700 || (waitedMs < 2000 && waitedMs - lastBusyMs < 300) else { break }
+                    try await Task.sleep(for: .milliseconds(10))
+                    waitedMs += 10
+                }
+                if !split.isReaderReady {
+                    logger.error("[CROSSFADE] Output helper not playing the new device after \(waitedMs)ms; using direct output")
+                    if !split.enableDirectOutput() {
+                        forceDirectOnNextSwitch = true
+                        throw CrossfadeError.secondaryTapFailed   // keep the old output (defer cleans up the secondary)
+                    }
+                }
+            }
+        }
+
         // Transition to crossfading phase now that warmup sleep has elapsed
         crossfadeState.beginCrossfading()
         logger.info("[CROSSFADE] Step 5: Crossfade in progress (\(CrossfadeConfig.duration * 1000)ms)")
@@ -1037,6 +1190,10 @@ final class ProcessTapController: ProcessTapControlling {
         nextCallbackID += 1
         _secondaryCallbackID = nextCallbackID
         let secondaryCallbackID = nextCallbackID
+        // Local patch 2026-11-10: render into the split-output ring instead of the device (see SplitOutput.swift).
+        secondarySplitPrestart = primaryWasAudible
+        let secondarySplit = makeSplitSlot(aggregateID: secondaryResources.aggregateDeviceID, outputUIDs: outputUIDs, prestart: secondarySplitPrestart)
+        secondaryResources.splitSlot = secondarySplit
         err = AudioDeviceCreateIOProcIDWithBlock(&secondaryResources.deviceProcID, secondaryResources.aggregateDeviceID, queue) { @Sendable [weak self] _, inInputData, _, outOutputData, _ in
             guard let self else {
                 // Zero output to prevent garbage audio if controller is deallocated
@@ -1046,7 +1203,15 @@ final class ProcessTapController: ProcessTapControlling {
                 }
                 return
             }
-            self.processAudioCallback(inInputData, to: outOutputData, callbackID: secondaryCallbackID)
+            if let secondarySplit, !secondarySplit.isBypassed {
+                Self.zeroOutputs(outOutputData)
+                secondarySplit.render(input: inInputData) { out in
+                    self.processAudioCallback(inInputData, to: out, callbackID: secondaryCallbackID)
+                }
+            } else {
+                self.processAudioCallback(inInputData, to: outOutputData, callbackID: secondaryCallbackID)
+                secondarySplit?.noteDirect(outOutputData)
+            }
         }
         guard err == noErr else {
             secondaryResources.destroy()
@@ -1054,6 +1219,9 @@ final class ProcessTapController: ProcessTapControlling {
         }
 
         disableHardwareInputStreams(aggregateID: secondaryResources.aggregateDeviceID, procID: secondaryResources.deviceProcID)
+        if let secondarySplit {
+            configureSplitOutput(secondarySplit, aggregateID: secondaryResources.aggregateDeviceID, procID: secondaryResources.deviceProcID)
+        }
 
         err = AudioDeviceStart(secondaryResources.aggregateDeviceID, secondaryResources.deviceProcID)
         guard err == noErr else {
@@ -1182,8 +1350,18 @@ final class ProcessTapController: ProcessTapControlling {
         // below, old callback no longer matches _primaryCallbackID → zeros output) prevent races
         // with processMappedBuffers().
         let preferred = preferredStereoChannels(for: outputUIDs.first)
+        let previousStereo = (left: _primaryPreferredStereoLeftChannel, right: _primaryPreferredStereoRightChannel)
         _primaryPreferredStereoLeftChannel = preferred.left
         _primaryPreferredStereoRightChannel = preferred.right
+        // Any failure before the new tap is adopted keeps the old one playing with its own channel pair
+        // (re-review 3 Codex F07: aggregate creation / readiness failures too).
+        var adopted = false
+        defer {
+            if !adopted {
+                _primaryPreferredStereoLeftChannel = previousStereo.left
+                _primaryPreferredStereoRightChannel = previousStereo.right
+            }
+        }
 
         newResources.tapID = tapID
 
@@ -1210,8 +1388,13 @@ final class ProcessTapController: ProcessTapControlling {
         }
 
         nextCallbackID += 1
+        let previousPrimaryCallbackID = _primaryCallbackID
         _primaryCallbackID = nextCallbackID
         let switchCallbackID = nextCallbackID
+        // Local patch 2026-11-10: render into the split-output ring instead of the device (see SplitOutput.swift).
+        let switchPrestart = primaryWasAudible && !forceDirectOnNextSwitch
+        let switchSplit = makeSplitSlot(aggregateID: newResources.aggregateDeviceID, outputUIDs: outputUIDs, prestart: switchPrestart)
+        newResources.splitSlot = switchSplit
         err = AudioDeviceCreateIOProcIDWithBlock(&newResources.deviceProcID, newResources.aggregateDeviceID, queue) { @Sendable [weak self] _, inInputData, _, outOutputData, _ in
             guard let self else {
                 // Zero output to prevent garbage audio if controller is deallocated
@@ -1221,22 +1404,65 @@ final class ProcessTapController: ProcessTapControlling {
                 }
                 return
             }
-            self.processAudioCallback(inInputData, to: outOutputData, callbackID: switchCallbackID)
+            if let switchSplit, !switchSplit.isBypassed {
+                Self.zeroOutputs(outOutputData)
+                switchSplit.render(input: inInputData) { out in
+                    self.processAudioCallback(inInputData, to: out, callbackID: switchCallbackID)
+                }
+            } else {
+                self.processAudioCallback(inInputData, to: outOutputData, callbackID: switchCallbackID)
+                switchSplit?.noteDirect(outOutputData)
+            }
         }
         guard err == noErr else {
+            _primaryCallbackID = previousPrimaryCallbackID   // the old tap keeps playing (was: permanent silence)
             newResources.destroy()
             throw CrossfadeError.tapCreationFailed(err)
         }
 
         disableHardwareInputStreams(aggregateID: newResources.aggregateDeviceID, procID: newResources.deviceProcID)
+        if let switchSplit {
+            if forceDirectOnNextSwitch {
+                forceDirectOnNextSwitch = false
+                switchSplit.enableDirectOutput()   // before configure: the outputs stay on (restorable, see configureOutput)
+                switchSplit.clearPrestart()
+            }
+            configureSplitOutput(switchSplit, aggregateID: newResources.aggregateDeviceID, procID: newResources.deviceProcID)
+        }
 
         err = AudioDeviceStart(newResources.aggregateDeviceID, newResources.deviceProcID)
         guard err == noErr else {
+            _primaryCallbackID = previousPrimaryCallbackID   // the old tap keeps playing (was: permanent silence)
             newResources.destroy()
             throw CrossfadeError.tapCreationFailed(err)
         }
 
+        // Local patch (re-review R06): a destructive switch has no crossfade wait. If the replaced tap was audible, give
+        // the helper 700 ms to play the new ring, else play directly (the watchdog restores the split path later).
+        if let switchSplit, switchPrestart, !switchSplit.isBypassed {
+            Task { @MainActor [weak self] in
+                // 700 ms, longer (≤2 s) while the helper was busy within the last 300 ms (re-reviews 3 F5 / max MIN-3)
+                var waitedMs = 0
+                var lastBusyMs = -1000
+                while !switchSplit.isReaderReady {
+                    if SplitOutput.shared.isHelperBusy { lastBusyMs = waitedMs }
+                    guard waitedMs < 700 || (waitedMs < 2000 && waitedMs - lastBusyMs < 300) else { break }
+                    try? await Task.sleep(for: .milliseconds(20))
+                    waitedMs += 20
+                }
+                // The new tap has not written yet (slow device): keep the hold, the watchdog ends it on the echo or
+                // after 6 s, so the device is up when the sound starts.
+                guard switchSplit.writerStarted else { return }
+                defer { switchSplit.clearPrestart() }
+                guard !switchSplit.isReaderReady, !switchSplit.isBypassed, switchSplit.wasAudible(within: 1.0) else { return }
+                if switchSplit.enableDirectOutput() {
+                    self?.logger.error("[SWITCH] Output helper not playing the new device after \(waitedMs)ms; using direct output")
+                }
+            }
+        }
+
         // Destroy old resources, adopt new
+        adopted = true
         primaryResources.destroy()
         primaryResources = newResources
         targetDeviceUIDs = outputUIDs

@@ -80,6 +80,24 @@ final class AudioProcessMonitor: AudioProcessMonitoring {
     private var processListenerBlocks: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
     private var monitoredProcesses: Set<AudioObjectID> = []
     private var periodicRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshScheduled = false
+
+    /// Local patch 2026-11-11: run-state notifications per process object. macOS never sent
+    /// kAudioProcessPropertyIsRunning for Zoom, but it does send kAudioProcessPropertyDevices when a process starts or
+    /// stops IO — only on the Input/Output scopes (a Global-scope registration never fires; the last transition of a
+    /// stop arrives on the input side), measured 2026-11-11 (start and stop of Zoom, 1–10 ms).
+    private static let runStateAddresses: [AudioObjectPropertyAddress] = [
+        AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunning,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        ),
+        AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyDevices,
+            mScope: kAudioObjectPropertyScopeWildcard,
+            mElement: kAudioObjectPropertyElementMain
+        ),
+    ]
 
     private var processListAddress = AudioObjectPropertyAddress(
         mSelector: kAudioHardwarePropertyProcessObjectList,
@@ -170,6 +188,7 @@ final class AudioProcessMonitor: AudioProcessMonitoring {
         // Periodic refresh as safety net — CoreAudio property listeners can miss
         // notifications during rapid process lifecycle changes (quit + relaunch).
         startPeriodicRefresh()
+
     }
 
     func stop() {
@@ -202,6 +221,7 @@ final class AudioProcessMonitor: AudioProcessMonitoring {
     }
 
     private func refresh() {
+        guard processListListenerBlock != nil else { return }   // stopped (a queued refresh must not re-add listeners)
         do {
             let processIDs = try AudioObjectID.readProcessList()
             let runningApps = NSWorkspace.shared.runningApplications
@@ -225,6 +245,12 @@ final class AudioProcessMonitor: AudioProcessMonitoring {
                 let resolvedApp = isRealApp ? directApp : findResponsibleApp(for: pid, in: runningAppsByPID)
                 let parentPID = resolvedApp?.processIdentifier ?? pid
                 let isHelper = parentPID != pid
+
+                // Local patch 2026-11-10: never tap FineTune's own FineTuneOutputHelper. Its audio IS FineTune's
+                // processed output; it resolves to this app (responsible PID) and tapping it would mute the
+                // helper and feed its output back into itself (seen in the first test as "ProcessTapController(FineTune)").
+                if parentPID == myPID || pid == SplitOutput.shared.helperProcessID
+                    || (objectID.readProcessBundleID()?.hasPrefix("com.finetuneapp.") ?? false) { continue }
 
                 // Use resolved app's info, fall back to Core Audio bundle ID
                 let name = resolvedApp?.localizedName
@@ -293,50 +319,69 @@ final class AudioProcessMonitor: AudioProcessMonitoring {
             removeProcessListener(for: objectID)
         }
 
-        // Add listeners for new processes
+        // Add listeners for new processes (an incomplete registration is retried next refresh, re-review 3 Codex F09)
         let added = currentSet.subtracting(monitoredProcesses)
-        for objectID in added {
-            addProcessListener(for: objectID)
+        var incomplete = Set<AudioObjectID>()
+        for objectID in added where !addProcessListener(for: objectID) {
+            incomplete.insert(objectID)
         }
 
-        monitoredProcesses = currentSet
+        monitoredProcesses = currentSet.subtracting(incomplete)
     }
 
-    private func addProcessListener(for objectID: AudioObjectID) {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyIsRunning,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
+    /// Registers all run-state listeners of a process object, or none (then false: retried on the next refresh).
+    @discardableResult
+    private func addProcessListener(for objectID: AudioObjectID) -> Bool {
+        // FineTune itself and its output helper change devices with every tap: not apps to watch.
+        if let pid = try? objectID.readProcessPID(),
+           pid == ProcessInfo.processInfo.processIdentifier || pid == SplitOutput.shared.helperProcessID {
+            return true
+        }
 
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor [weak self] in
-                self?.refresh()
+                self?.scheduleRefresh()
             }
         }
 
-        let status = AudioObjectAddPropertyListenerBlock(objectID, &address, .main, block)
+        var done: [AudioObjectPropertyAddress] = []
+        for var address in Self.runStateAddresses {
+            let status = AudioObjectAddPropertyListenerBlock(objectID, &address, .main, block)
+            if status == noErr {
+                done.append(address)
+            } else {
+                logger.warning("Failed to add run-state listener for \(objectID): \(status)")
+                for var added in done {
+                    AudioObjectRemovePropertyListenerBlock(objectID, &added, .main, block)
+                }
+                return false
+            }
+        }
+        processListenerBlocks[objectID] = block
+        return true
+    }
 
-        if status == noErr {
-            processListenerBlocks[objectID] = block
-        } else {
-            logger.warning("Failed to add isRunning listener for \(objectID): \(status)")
+    /// One start or stop fires 2–4 notifications within ~40 ms: refresh once for them.
+    private func scheduleRefresh() {
+        guard !refreshScheduled else { return }
+        refreshScheduled = true
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(15))
+            guard let self else { return }
+            self.refreshScheduled = false
+            self.refresh()
         }
     }
 
     private func removeProcessListener(for objectID: AudioObjectID) {
         guard let block = processListenerBlocks.removeValue(forKey: objectID) else { return }
 
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyIsRunning,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-
-        let status = AudioObjectRemovePropertyListenerBlock(objectID, &address, .main, block)
-        // Tolerate kAudioHardwareBadObjectError (-66680): process object already destroyed
-        if status != noErr && status != OSStatus(kAudioHardwareBadObjectError) {
-            logger.warning("Failed to remove isRunning listener for \(objectID): \(status)")
+        for var address in Self.runStateAddresses {
+            let status = AudioObjectRemovePropertyListenerBlock(objectID, &address, .main, block)
+            // Tolerate kAudioHardwareBadObjectError (-66680): process object already destroyed
+            if status != noErr && status != OSStatus(kAudioHardwareBadObjectError) {
+                logger.warning("Failed to remove run-state listener for \(objectID): \(status)")
+            }
         }
     }
 

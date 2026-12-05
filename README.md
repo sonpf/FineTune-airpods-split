@@ -1,3 +1,11 @@
+> **Fork Notice (AirPods Auto-Switching Fix — GPL v3):**
+> This fork of [ronitsingh10/FineTune](https://github.com/ronitsingh10/FineTune) (`v1.9.0`) fixes an issue where FineTune prevented macOS ↔ iPad AirPods automatic switching.
+>
+> - **Root cause:** Running the Core Audio process tap (input) and device playback (output) in one process caused macOS `audiomxd` to classify FineTune as `PlayAndRecord` / Voice Chat (smart-routing priority **501**), blocking incoming media switches (**301**) with `LowerPriority`.
+> - **Architecture:** Splits input tapping (`Record`, score **200**) and output playback (`FineTuneOutputHelper`, C daemon over shared-memory ring buffer v4, `MediaPlayback`, score **201**) while keeping the tap aggregate locked to the output device clock, with automatic fallback, watchdog recovery, and idle device release (< 1.5 s).
+> - **Additional fixes:** Routes follow-default apps when macOS promotes a newly connected Bluetooth device before FineTune's handler runs; adds `kAudioProcessPropertyDevices` listeners so muted apps like Zoom are caught in ~60 ms instead of waiting for the 10 s refresh; disables `ENABLE_CODE_COVERAGE` in Release builds.
+> - **Technical write-up & build instructions:** See [Helper/README.md](Helper/README.md) and [scripts/build-split.sh](scripts/build-split.sh).
+
 <img src="assets/icon.png" width="170" height="170" alt="FineTune app icon" align="left"/>
 
 <h3>FineTune</h3>

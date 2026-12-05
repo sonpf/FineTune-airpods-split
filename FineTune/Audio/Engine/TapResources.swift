@@ -19,6 +19,8 @@ nonisolated struct TapResources {
     var aggregateDeviceID: AudioObjectID = .unknown
     var deviceProcID: AudioDeviceIOProcID?
     var tapDescription: CATapDescription?
+    /// Split-output ring written by this IOProc (local patch 2026-11-10); freed once the IOProc is gone.
+    var splitSlot: SplitSlot?
 
     /// Whether these resources are currently active
     var isActive: Bool {
@@ -46,6 +48,8 @@ nonisolated struct TapResources {
             }
         }
         deviceProcID = nil
+        splitSlot?.release()
+        splitSlot = nil
 
         // Step 3: Destroy aggregate device
         if aggID.isValid {
@@ -83,12 +87,14 @@ nonisolated struct TapResources {
         let capturedTapID = tapID
         let capturedAggregateID = aggregateDeviceID
         let capturedProcID = deviceProcID
+        let capturedSplit = splitSlot
 
         // Clear instance state immediately
         tapID = .unknown
         aggregateDeviceID = .unknown
         deviceProcID = nil
         tapDescription = nil
+        splitSlot = nil
 
         // Dispatch blocking teardown to background
         queue.async {
@@ -103,6 +109,7 @@ nonisolated struct TapResources {
                     Self.logger.error("AudioDeviceDestroyIOProcID failed for aggregate \(capturedAggregateID): OSStatus \(destroyProcErr)")
                 }
             }
+            capturedSplit?.release()
 
             // Step 3: Destroy aggregate device
             if capturedAggregateID.isValid {

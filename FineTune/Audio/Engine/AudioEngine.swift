@@ -1305,9 +1305,10 @@ final class AudioEngine {
 
     /// Routes all followsDefault apps to the given device UID and switches their taps.
     /// Early-exits if all apps are already routed to the target (avoids unnecessary tap switches).
-    private func routeFollowsDefaultApps(to targetUID: String) {
+    private func routeFollowsDefaultApps(to targetUID: String, retryOnFailure: Bool = true) {
         guard !followsDefault.allSatisfy({ appDeviceRouting[$0] == targetUID }) else { return }
 
+        let previousRouting = appDeviceRouting
         for pid in followsDefault {
             appDeviceRouting[pid] = targetUID
         }
@@ -1320,6 +1321,7 @@ final class AudioEngine {
         guard !tapsToSwitch.isEmpty else { return }
 
         Task {
+            var failed = false
             for (app, tap) in tapsToSwitch {
                 do {
                     let preferredTapSourceUID = self.preferredTapSourceDeviceUID(forOutputUIDs: [targetUID], isFollowsDefault: true)
@@ -1328,6 +1330,17 @@ final class AudioEngine {
                     self.applyAutoEQToTap(tap)
                 } catch {
                     self.logger.error("Failed to switch \(app.name) to \(targetUID): \(error.localizedDescription)")
+                    // Local patch 2026-11-11 (re-review R10): the table must not claim a switch that did not happen,
+                    // or the early exit above blocks every retry to this device while the tap stays on the old one
+                    // (its device-stream tap then misses the app: no mute / volume).
+                    if self.appDeviceRouting[app.id] == targetUID { self.appDeviceRouting[app.id] = previousRouting[app.id] }
+                    failed = true
+                }
+            }
+            if failed && retryOnFailure {
+                try? await Task.sleep(for: .seconds(2))
+                if self.deviceVolumeMonitor.defaultDeviceUID == targetUID {
+                    self.routeFollowsDefaultApps(to: targetUID, retryOnFailure: false)
                 }
             }
         }
@@ -1539,6 +1552,15 @@ final class AudioEngine {
         if isNewDeviceHigherPriority, deviceUID != currentDefault {
             // A higher-priority device reconnected — switch to it
             reEvaluateOutputDefault()
+        } else if isNewDeviceHigherPriority, currentDefault == deviceUID {
+            // Local patch 2026-11-11: macOS already made the new highest-priority device the default before this
+            // device-list notification (Bluetooth does this; the default change was deferred as "unknown device").
+            // Upstream did nothing here, so apps following the default kept their device-stream taps on the old
+            // device while the apps themselves moved on: e.g. Zoom on AirPods was neither muted nor volume-adjusted
+            // (2026-11-11 10:25). Accept it and move those taps.
+            lastConfirmedDefaultUID = deviceUID
+            routeFollowsDefaultApps(to: deviceUID)
+            logger.notice("New highest-priority device \(deviceName, privacy: .public) is already the default; routed apps following the default")
         } else if !isNewDeviceHigherPriority, currentDefault == deviceUID {
             // macOS already auto-switched to the lower-priority device — restore
             // what the user was on (not highest priority — they may have chosen a mid-priority device)
@@ -1894,8 +1916,11 @@ final class AudioEngine {
                 let now = Date()
 
                 for (pid, tap) in self.taps {
-                    // Skip muted apps — no callbacks while muted isn't a health signal
-                    guard !tap.isMuted else { continue }
+                    // Local patch 2026-11-11: upstream skipped muted apps here ("no callbacks while muted"), but a
+                    // muted tap keeps running its IOProc (processAudioCallback stamps _lastRenderHostTime before the
+                    // mute early-return), so it is checked like any other. Skipping it meant a muted app whose tap
+                    // died (device glitch) was never re-tapped and became audible again — the case that matters most
+                    // here (Zoom muted during a recorded class).
 
                     // Skip PIDs in recovery cooldown to prevent recreation thrashing
                     if let cooldownEnd = self.tapRecoveryCooldownUntil[pid], now < cooldownEnd {
@@ -1908,6 +1933,13 @@ final class AudioEngine {
                     // Paused apps have no callbacks, which is normal — not a health signal.
                     let isActivelyStreaming = self.processMonitor.activeApps.contains { $0.id == pid }
                     guard isActivelyStreaming else {
+                        consecutiveMisses[pid] = 0
+                        continue
+                    }
+                    // Local patch 2026-11-11 (re-review 3 F9): IsRunning is input OR output, but tap callbacks follow
+                    // the app's output; an app that only records (e.g. Zoom's mic meter) would be re-tapped every
+                    // ~26 s. Only judge apps whose output is running.
+                    guard Self.isRunningOutput(tap.app.processObjectIDs) else {
                         consecutiveMisses[pid] = 0
                         continue
                     }
@@ -1931,6 +1963,21 @@ final class AudioEngine {
                 self.tapRecoveryCooldownUntil = self.tapRecoveryCooldownUntil.filter { self.taps[$0.key] != nil }
             }
         }
+    }
+
+    /// Whether any of the process objects is running output IO (kAudioProcessPropertyIsRunningOutput).
+    private static func isRunningOutput(_ objectIDs: [AudioObjectID]) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunningOutput,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        for objectID in objectIDs {
+            var value: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, &value) == noErr, value != 0 { return true }
+        }
+        return false
     }
 
     private func stopHealthMonitor() {
